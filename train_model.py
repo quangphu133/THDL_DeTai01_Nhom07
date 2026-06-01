@@ -10,12 +10,12 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torchvision import datasets, transforms, models
+from collections import Counter
+from tqdm import tqdm
 
-# ============================
 # CAU HINH
-# ============================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, 'oxford-flowers-102')
 TRAIN_DIR = os.path.join(DATA_DIR, 'train')
@@ -39,9 +39,7 @@ print("=" * 60)
 print("  PHAN LOAI HOA - OXFORD 102 (ResNet50)")
 print("=" * 60)
 
-# ============================
 # 1. DATA AUGMENTATION & LOADING
-# ============================
 print("[1/5] Chuan bi du lieu...")
 
 train_transform = transforms.Compose([
@@ -63,34 +61,58 @@ val_transform = transforms.Compose([
 train_dataset = datasets.ImageFolder(TRAIN_DIR, transform=train_transform)
 val_dataset = datasets.ImageFolder(VALID_DIR, transform=val_transform)
 
-train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0, pin_memory=True)
-val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0, pin_memory=True)
-
 NUM_CLASSES = len(train_dataset.classes)
 
 with open(CAT_TO_NAME_FILE, 'r') as f:
     cat_to_name = json.load(f)
 
+# --- XU LY MAT CAN BANG DU LIEU ---
+print("  Dang phan tich phan bo du lieu...")
+targets = train_dataset.targets
+class_counts = Counter(targets)
+print(f"  Lop nhieu anh nhat: {max(class_counts.values())} anh")
+print(f"  Lop it anh nhat:    {min(class_counts.values())} anh")
+print(f"  Ti le mat can bang: {max(class_counts.values()) / max(min(class_counts.values()), 1):.1f}x")
+
+# 1) Class weights cho Loss Function (phat nang lop it anh)
+class_weights = []
+for i in range(NUM_CLASSES):
+    count = class_counts.get(i, 1)
+    class_weights.append(1.0 / count)
+# Normalize de tong = NUM_CLASSES
+weight_sum = sum(class_weights)
+class_weights = [w * NUM_CLASSES / weight_sum for w in class_weights]
+class_weights_tensor = torch.FloatTensor(class_weights).to(device)
+print(f"  Class weights (min/max): {min(class_weights):.3f} / {max(class_weights):.3f}")
+
+# 2) WeightedRandomSampler: oversample lop it anh trong moi epoch
+sample_weights = [1.0 / class_counts[t] for t in targets]
+sampler = WeightedRandomSampler(
+    weights=sample_weights,
+    num_samples=len(train_dataset),
+    replacement=True
+)
+print("  WeightedRandomSampler: ACTIVE")
+
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler, num_workers=0, pin_memory=True)
+val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0, pin_memory=True)
+
 print(f"  So lop (classes):  {NUM_CLASSES}")
 print(f"  So anh training:   {len(train_dataset)}")
 print(f"  So anh validation: {len(val_dataset)}")
 
-# ============================
 # 2. XAY DUNG MO HINH
-# ============================
 print("\n[2/5] Xay dung mo hinh ResNet50...")
 model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
 num_ftrs = model.fc.in_features
 model.fc = nn.Linear(num_ftrs, NUM_CLASSES)
 model = model.to(device)
 
-criterion = nn.CrossEntropyLoss()
+criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
 optimizer = optim.AdamW(model.parameters(), lr=0.001, weight_decay=1e-4)
 scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3, min_lr=1e-7)
 
-# ============================
 # 3. TRAINING
-# ============================
 print("\n[3/5] Bat dau huan luyen...")
 best_val_acc = 0.0
 patience_counter = 0
@@ -103,7 +125,9 @@ for epoch in range(EPOCHS):
     
     model.train()
     running_loss, correct, total = 0.0, 0, 0
-    for inputs, labels in train_loader:
+    train_bar = tqdm(train_loader, desc=f'Epoch [{epoch+1:2d}/{EPOCHS}] Train', leave=False,
+                     bar_format='{l_bar}{bar:20}{r_bar}{bar:-20b}')
+    for inputs, labels in train_bar:
         inputs, labels = inputs.to(device), labels.to(device)
         optimizer.zero_grad()
         outputs = model(inputs)
@@ -114,13 +138,16 @@ for epoch in range(EPOCHS):
         running_loss += loss.item() * inputs.size(0)
         correct += outputs.max(1)[1].eq(labels).sum().item()
         total += labels.size(0)
+        train_bar.set_postfix(loss=f'{running_loss/total:.4f}', acc=f'{correct/total:.4f}')
     train_loss = running_loss / total
     train_acc = correct / total
 
     model.eval()
     val_running_loss, val_correct, val_total = 0.0, 0, 0
+    val_bar = tqdm(val_loader, desc=f'Epoch [{epoch+1:2d}/{EPOCHS}] Valid', leave=False,
+                   bar_format='{l_bar}{bar:20}{r_bar}{bar:-20b}')
     with torch.no_grad():
-        for inputs, labels in val_loader:
+        for inputs, labels in val_bar:
             inputs, labels = inputs.to(device), labels.to(device)
             outputs = model(inputs)
             loss = criterion(outputs, labels)
@@ -128,6 +155,7 @@ for epoch in range(EPOCHS):
             val_running_loss += loss.item() * inputs.size(0)
             val_correct += outputs.max(1)[1].eq(labels).sum().item()
             val_total += labels.size(0)
+            val_bar.set_postfix(loss=f'{val_running_loss/val_total:.4f}', acc=f'{val_correct/val_total:.4f}')
     val_loss = val_running_loss / val_total
     val_acc = val_correct / val_total
 
@@ -160,9 +188,7 @@ for epoch in range(EPOCHS):
 total_time = time.time() - start_time
 print(f"Huan luyen hoan tat! Thoi gian: {total_time/60:.1f} phut")
 
-# ============================
 # 4. DANH GIA & BIEU DO
-# ============================
 print("\n[4/5] Ve bieu do...")
 fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 axes[0].plot(history['train_acc'], label='Train')
